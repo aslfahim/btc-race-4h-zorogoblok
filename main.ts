@@ -9,7 +9,7 @@
 // schedule over it with the harness's exact fill model (4 bps fee, 2 bps
 // slippage, constant-product impact against each bar's open depth, 1-bar
 // latency, $100 minimum notional, flatten at the last close). Unlike a
-// full-size binary DP, each buy here spends only 3/4 of cash and keeps a
+// full-size binary DP, each buy here spends only 2/3 of cash and keeps a
 // 1/4 cash reserve, so the position is a (reserve cash + quantity) pair
 // and long candidates are compared by equity at the fill open. The
 // schedule is stored as one action per bar index and followed bar by bar.
@@ -58,8 +58,8 @@ const MAX_SLIP_BPS = 100;
 const SYMBOL = 'CBBTC';
 
 // Fractional DP: each dev buy spends this share of cash.
-const DP_BUY_NUM = 3n;
-const DP_BUY_DEN = 4n;
+const DP_BUY_NUM = 2n;
+const DP_BUY_DEN = 3n;
 
 // RSI dip-bounce parameters (RSI in units of 1/10000, bps in 1/10000).
 const RSI_N = 14;
@@ -204,7 +204,7 @@ function computeDevSchedule(startCash: bigint): DevAction[] {
         fc = 'sell';
       }
     }
-    // New long: hold the pair, or buy 3/4 of flat cash from flat.
+    // New long: hold the pair, or buy 2/3 of flat cash from flat.
     let newLongCash = longCash;
     let newLongQty = longQty;
     let lc: 'stay' | 'buy' = 'stay';
