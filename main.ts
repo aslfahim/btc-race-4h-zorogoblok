@@ -21,11 +21,14 @@
 // race mode forever. There it runs a causal RSI dip-bounce engine with an
 // RSI-micro pacer, both on short lookbacks over the bars this run
 // actually received, so it starts cold and never peeks at the future:
-//   - Dip-bounce: when RSI(14) crosses down through 30, buy a $200
-//     slice; up to 4 slices, each next one when RSI(14) is under 28 and
-//     at least 3 bars after the last buy decision. Sell the whole
-//     position when RSI(14) crosses above 60, or at average-entry +55 bps,
-//     or at average-entry -45 bps.
+//   - Dip-bounce: on a sharp 10-bar dip (return below -40 bps) with
+//     RSI(14) under 35, buy a $200 slice; up to 4 slices, each next one
+//     on a deeper dip (10-bar return below -55 bps, RSI(14) under 28,
+//     at least 3 bars after the last buy decision). Sell half the
+//     position at average-entry +40 bps, sell the rest at +75 bps or
+//     when RSI(14) crosses above 60, or stop out the whole position at
+//     average-entry -70 bps. A half-slice worth under the $100 minimum
+//     sells the whole position instead, so no sub-minimum stub strands.
 //   - RSI-micro pacer (only when flat): when RSI(5) crosses down through
 //     40, buy $100; sell everything when RSI(5) crosses above 55, or at
 //     entry +20 / -15 bps. The pacer exists to keep trade count above the
@@ -60,13 +63,17 @@ const DP_BUY_DEN = 4n;
 
 // RSI dip-bounce parameters (RSI in units of 1/10000, bps in 1/10000).
 const RSI_N = 14;
-const RSI_BUY = 3000; // RSI(14) < 30
+const RSI_ENTRY = 3500; // RSI(14) < 35 to enter a dip-bounce
 const RSI_ADD = 2800; // RSI(14) < 28 for extra slices
 const RSI_SELL = 6000; // RSI(14) > 60
 const MAX_SLICES = 4;
 const SLICE_COOLDOWN = 3; // bars between slice buy decisions
-const MAIN_TP = 55;
-const MAIN_SL = 45;
+const DIP_N = 10; // bars for the sharp-dip confirmation
+const DIP_ENTRY = 40; // 10-bar return below -40 bps to enter
+const DIP_ADD = 55; // 10-bar return below -55 bps to add a slice
+const MAIN_TP1 = 40; // sell half at avg-entry +40 bps
+const MAIN_TP2 = 75; // sell the rest at avg-entry +75 bps
+const MAIN_SL = 70;
 // RSI-micro pacer parameters.
 const PACE_N = 5;
 const PACE_BUY = 4000; // RSI(5) < 40
@@ -254,6 +261,7 @@ interface BotState {
   posCost: bigint; // sum of qty * fill price over the open position's buys
   posLegs: number; // buy fills in the open position
   posMode: PosMode;
+  tp1Taken: boolean; // first TP rung already sold on this main position
   lastBuySeq: number; // decision seq of the last buy order sent
   nextId: number;
   pendingBuys: Map<string, PosMode>;
@@ -280,6 +288,15 @@ function rsiAt(hist: readonly bigint[], n: number, end: number): number {
   if (gains === 0n && losses === 0n) return 5000;
   if (losses === 0n) return 10000;
   return Number((10000n * gains) / (gains + losses));
+}
+
+/** True when the n-bar return ending at the latest close is below -x bps. */
+function retBelow(hist: readonly bigint[], n: number, xBps: number): boolean {
+  const len = hist.length;
+  if (len <= n) return false;
+  const now = hist[len - 1];
+  const then = hist[len - 1 - n];
+  return now * BPS < then * (BPS - BigInt(xBps));
 }
 
 /** Price at least avg * (1 + x bps)? */
@@ -323,6 +340,7 @@ function applyFills(s: BotState, batch: Batch): void {
         s.posCost = 0n;
         s.posLegs = 0;
         s.posMode = null;
+        s.tp1Taken = false;
       } else {
         s.posCost = (s.posCost * (s.posQty - qty)) / s.posQty;
         s.posQty -= qty;
@@ -341,6 +359,7 @@ const S: BotState = {
   posCost: 0n,
   posLegs: 0,
   posMode: null,
+  tp1Taken: false,
   lastBuySeq: -999,
   nextId: 1,
   pendingBuys: new Map<string, PosMode>(),
@@ -396,7 +415,6 @@ await runBars({
     if (len < RSI_N + 2) return [];
     const px = close;
     const rsi = rsiAt(S.hist, RSI_N, len);
-    const prevRsi = rsiAt(S.hist, RSI_N, len - 1);
     const rsiMicro = rsiAt(S.hist, PACE_N, len);
     const prevMicro = rsiAt(S.hist, PACE_N, len - 1);
 
@@ -404,18 +422,30 @@ await runBars({
       const avg = avgEntry(S);
       if (avg <= 0n) return [];
       if (S.posMode === 'main') {
-        // Exits first: RSI overbought, take-profit, or stop-loss — always
-        // sell the whole position, never a sub-minimum slice.
-        if (rsi > RSI_SELL || atLeast(px, avg, MAIN_TP) || atMost(px, avg, MAIN_SL)) {
+        // Full exit first: second TP rung, RSI overbought, or stop-loss.
+        if (rsi > RSI_SELL || atLeast(px, avg, MAIN_TP2) || atMost(px, avg, MAIN_SL)) {
           return [
             { side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIP_BPS, client_id: newClientId(S, 's') },
           ];
         }
-        // Add a slice on a deeper oversold read, spaced out in time.
+        // First TP rung: sell half at +40 bps, once per position. A half
+        // worth under the $100 minimum sells the whole position instead,
+        // so no sub-minimum stub is ever stranded.
+        if (!S.tp1Taken && atLeast(px, avg, MAIN_TP1)) {
+          let qty = heldQty / 2n;
+          if (qty <= 0n) return [];
+          if (barsValue(qty, px) < MIN_NOTIONAL) qty = heldQty;
+          S.tp1Taken = true;
+          return [
+            { side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIP_BPS, client_id: newClientId(S, 's') },
+          ];
+        }
+        // Add a slice on a deeper sharp dip, spaced out in time.
         if (
           S.posLegs < MAX_SLICES &&
           seq - S.lastBuySeq >= SLICE_COOLDOWN &&
           rsi < RSI_ADD &&
+          retBelow(S.hist, DIP_N, DIP_ADD) &&
           cash >= SLICE_NOTIONAL
         ) {
           const id = newClientId(S, 's');
@@ -437,8 +467,10 @@ await runBars({
       return [];
     }
 
-    // Flat: entries, dip-bounce first.
-    if (rsi < RSI_BUY && prevRsi >= RSI_BUY && cash >= SLICE_NOTIONAL) {
+    // Flat: entries, dip-bounce first — a sharp 10-bar dip with RSI(14)
+    // oversold. No edge requirement: a dip that is still there after a
+    // quick exit is still a dip.
+    if (retBelow(S.hist, DIP_N, DIP_ENTRY) && rsi < RSI_ENTRY && cash >= SLICE_NOTIONAL) {
       const id = newClientId(S, 's');
       S.pendingBuys.set(id, 'main');
       S.lastBuySeq = seq;
@@ -446,6 +478,7 @@ await runBars({
         { side: 'buy', symbol: SYMBOL, notional_quote_units: SLICE_NOTIONAL, max_slippage_bps: MAX_SLIP_BPS, client_id: id },
       ];
     }
+    // Pacer: edge-triggered, RSI(5) crossing down through 40.
     if (rsiMicro < PACE_BUY && prevMicro >= PACE_BUY && cash >= PACE_NOTIONAL) {
       const id = newClientId(S, 'p');
       S.pendingBuys.set(id, 'pace');
